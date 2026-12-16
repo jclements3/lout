@@ -2321,6 +2321,7 @@ static void svg_ps_module_grestore(void);
 static void svg_ps_module_translate(double tx, double ty);
 static void svg_ps_module_rotate(double angle_deg);
 static void svg_ps_module_scale(double sx, double sy);
+static void svg_ps_module_sync_frame(void);
 
 static void SVG_SaveGraphicState(OBJECT x)
 {
@@ -2356,6 +2357,7 @@ static void SVG_RestoreGraphicState(void)
     svg_outer_ctm[i] = svg_outer_ctm_stack[gs_top][i];
   gs_top--;
   svg_ps_module_grestore();
+  svg_ps_module_sync_frame();
 }
 
 static void SVG_CoordTranslate(FULL_LENGTH xdist, FULL_LENGTH ydist)
@@ -2531,6 +2533,10 @@ typedef struct svg_gstate {
   /* restored by grestore (gs_top--), exactly mirroring PS clip-stack   */
   /* semantics.                                                          */
   int    clip_empty;
+  /* hidden_emitted: 1 once svg_ps_module_sync_frame has opened a        */
+  /* <g display="none"> for this clip_empty region, so nested restores   */
+  /* inside the region do not open another one.  Inherited by gsave.     */
+  int    hidden_emitted;
   /* texture_kind: 0 = solid (default), otherwise an index into the     */
   /* svg_tex_names[] table.  Set by LoutSetTexture when its argument    */
   /* carries a recognised texture kind; consumed by svg_ps_emit_path   */
@@ -3302,6 +3308,7 @@ static void svg_ps_init(svg_ps_state *s)
   s->gs[0].baseline_m[2] = 0.0; s->gs[0].baseline_m[3] = 1.0;
   s->gs[0].baseline_m[4] = 0.0; s->gs[0].baseline_m[5] = 0.0;
   s->gs[0].clip_empty = 0;
+  s->gs[0].hidden_emitted = 0;
   s->gs[0].texture_kind = SVG_TEX_SOLID;
   /* Default active font: Times-Roman 10pt (in internal units).  Any   */
   /* findfont/scalefont/setfont sequence in the prologue will override.*/
@@ -4021,6 +4028,62 @@ static void svg_ps_module_scale(double sx, double sy)
   double t[6];
   t[0] = sx;  t[1] = 0.0; t[2] = 0.0; t[3] = sy; t[4] = 0.0; t[5] = 0.0;
   svg_ps_module_concat_baseline(t);
+}
+
+/* svg_ps_module_sync_frame - called by SVG_RestoreGraphicState once the   */
+/* C-side and interpreter stacks have both been popped, i.e. just before  */
+/* Lout prints the child object of a @Graphic whose left-hand PostScript  */
+/* has run.  That PostScript may have left the CTM moved away from the    */
+/* SVG <g> chain (e.g. @Diag's `translate { CTR to { ... } }`, which ends */
+/* `... ldiagpsub translate 0 dg rotate 1 1 scale gsave`), or may have   */
+/* clipped to an empty path (the `newpath clip` first pass of the same    */
+/* idiom).  Paths drawn by the interpreter already honour both via the    */
+/* path-delta and clip_empty, but the child object (words, rules, nested  */
+/* graphics) is printed by the layout engine straight into the <g> chain, */
+/* so without this it stayed at its untranslated spot -- and showed       */
+/* twice, once for the clipped pass.  Mirror PostScript here: open a <g>  */
+/* carrying the outstanding delta inv(baseline) * CTM and re-anchor the   */
+/* baseline to the CTM, or a display="none" group for an empty clip.      */
+/* Both groups close with the enclosing C-side graphics state.            */
+static void svg_ps_module_sync_frame(void)
+{
+  svg_gstate *g;
+  double inv[6], d[6], det;
+  const double *b;
+  char buf[160];
+  int i, moved;
+  if( out_fp == NULL || gs_top < 0 )
+    return;
+  g = &g_psstate.gs[g_psstate.gs_top];
+  if( g->clip_empty )
+  {
+    if( !g->hidden_emitted )
+    {
+      fputs("<g display=\"none\">\n", out_fp);
+      gs_groups[gs_top]++;
+      g->hidden_emitted = 1;
+    }
+    return;
+  }
+  b = g->baseline_m;
+  det = b[0]*b[3] - b[1]*b[2];
+  if( fabs(det) < 1e-12 )
+    return;
+  inv[0] =  b[3] / det;  inv[1] = -b[1] / det;
+  inv[2] = -b[2] / det;  inv[3] =  b[0] / det;
+  inv[4] = -(b[4] * inv[0] + b[5] * inv[2]);
+  inv[5] = -(b[4] * inv[1] + b[5] * inv[3]);
+  svg_ps_mat_mul(g->m, inv, d);        /* d = CTM * inv(baseline) */
+  moved = fabs(d[0] - 1.0) > 1e-6 || fabs(d[1]) > 1e-6 ||
+          fabs(d[2]) > 1e-6 || fabs(d[3] - 1.0) > 1e-6 ||
+          fabs(d[4]) > 0.001 * (double) PT || fabs(d[5]) > 0.001 * (double) PT;
+  if( !moved )
+    return;
+  sprintf(buf, "matrix(%.6f %.6f %.6f %.6f %.3f %.3f)",
+    d[0], d[1], d[2], d[3], d[4] / (double) PT, d[5] / (double) PT);
+  svg_open_transform_g(buf);
+  for( i = 0; i < 6; i++ )
+    g->baseline_m[i] = g->m[i];
 }
 
 
@@ -6154,8 +6217,26 @@ static int svg_ps_exec_op(svg_ps_state *s, const char *name)
   case SVG_OP_ROUND:
     a = svg_ps_pop(s); svg_ps_push_num(s, floor(a + 0.5)); return 1;
   case SVG_OP_CVI:
-    a = svg_ps_pop(s); svg_ps_push_num(s, (double)(long)a); return 1;
-  case SVG_OP_CVR: return 1;  /* numeric already */
+  case SVG_OP_CVR:
+  {
+    /* cvi/cvr accept a number or a numeric string.  The string form      */
+    /* matters: diagf.lpg's ldiagdecodelength does `(0.5f) (f) search    */
+    /* ... cvr ft`, so treating cvr as a no-op left a string on the       */
+    /* stack, `ft` popped it as 0, and every @Diag arrowlength decoded    */
+    /* to 0 -- links then ran to the node edge and the arrowhead was      */
+    /* drawn one arrowlength past it.                                     */
+    svg_value v = svg_ps_pop_value(s);
+    if( v.kind == SVG_VK_STRING )
+      a = v.name != NULL ? strtod(v.name, NULL) : 0.0;
+    else if( v.kind == SVG_VK_NUM || v.kind == SVG_VK_BOOL )
+      a = v.num;
+    else
+      a = 0.0;
+    if( op_id == SVG_OP_CVI )
+      a = (double)(long)a;
+    svg_ps_push_num(s, a);
+    return 1;
+  }
   case SVG_OP_CVS:
   {
     char numbuf[64];
@@ -7152,8 +7233,13 @@ static void svg_ps_run(const char *buf, int n, svg_ps_state *s)
     }
   }
 
-  if( s->had_geom )
-    svg_ps_emit_path(s, 1, 0);
+  /* A path left unpainted at the end of the run is NOT stroked: PostScript */
+  /* never paints implicitly.  @Diag's ldiagdosegpath builds each outline  */
+  /* segment with `newpath ... lineto` and hands it to the outline style;  */
+  /* ldiagnoline just pops its arguments, so the last segment stays the    */
+  /* current path.  Stroking it here drew a stray edge for every           */
+  /* `outlinestyle { noline }` node (the left side of a @Box, the base of  */
+  /* every arrowhead).                                                     */
 
   /* Sweep the dict pool to reclaim anonymous dicts that became unreachable  */
   /* during this run (e.g., tag-dicts that ldiagpoptagdict popped while a    */
