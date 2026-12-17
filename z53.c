@@ -45,8 +45,8 @@
 #define SVG_PS_STACK_DEPTH    512
 #define SVG_PS_GS_DEPTH       32
 #define SVG_PS_DICT_STACK_DEPTH 32
-#define SVG_PS_DICT_POOL      1024
-#define SVG_PS_DICT_ENTRIES   512   /* must be a power of 2: open-addressing */
+#define SVG_PS_DICT_POOL      256
+#define SVG_PS_DICT_ENTRIES   4096   /* must be a power of 2: open-addressing */
 #define SVG_PS_DICT_MASK      (SVG_PS_DICT_ENTRIES - 1)
 #define SVG_PS_MAX_RECURSION  256
 #define SVG_PATH_BUF_SIZE     16384
